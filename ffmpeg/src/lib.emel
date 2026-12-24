@@ -1,0 +1,408 @@
+# Reads and writes videos with FFmpeg: files, streams on a network, and cameras.
+#
+# ```emela
+# import Ffmpeg.{Ffmpeg, File, READ, SystemFfmpeg, WRITE, WriteSettings}
+#
+# # Writes the frames of a video as H.264.
+# with SystemFfmpeg, input = Ffmpeg.Read(File("in.mkv"), READ) {
+#   info = input.info()
+#   settings = WriteSettings(size: (info.width, info.height), rate: info.rate, ..WRITE)
+#   with output = Ffmpeg.Write("out.mp4", settings) {
+#     loop copy() {
+#       input.next() match {
+#         None        -> output.finish()
+#         Some(frame) -> {
+#           output.write(frame.image, frame.time)
+#           copy()
+#         }
+#       }
+#     }
+#   }
+# }
+# ```
+#
+# The C compiler needs the flags of FFmpeg's libraries in `EMELA_CC_ARGS` (see the README).
+
+import Image
+import Image.{Bgr8, Gray8, Image, Pixels, Rgb8}
+import Std.Bytes.{Bytes}
+
+## A video cannot be read, or not be written, as it was asked for.
+pub error CannotOpen(target: String, message: String) derive Show
+
+## The video cannot be read any further.
+pub error ReadFailed(message: String) derive Show
+
+## A frame, or the end of the video, could not be written.
+pub error WriteFailed(message: String) derive Show
+
+## What is read.
+pub enum Source {
+  ## A video file.
+  File(path: String)
+  ## A stream, such as `rtsp://192.168.0.10/live`, or anything else that FFmpeg opens by a URL.
+  Url(url: String)
+  ## A camera of this machine. On Linux its device, `/dev/video0`. On macOS `default`; its name, or
+  ## the start of it; or its number, which changes when other cameras come and go. The names differ
+  ## by model and language, such as `FaceTime HD Camera`: if there is no such camera, the message
+  ## lists those of the Mac.
+  ##
+  ## Its size and its rate are options: `("video_size", "1280x720")`, `("framerate", "30")`, and on
+  ## Linux `("input_format", "mjpeg")`, without which most USB cameras are too slow for HD. A camera
+  ## that does something else instead is a `CannotOpen`. Without these options, a camera of Linux
+  ## has the size that the last program has set, if its driver can, and a rate that the driver
+  ## chooses, and one of macOS gives 30 frames of 1280x720 in a second, or what comes nearest to
+  ## that.
+  ##
+  ## On macOS, it is the app from which the program was started that needs the permission to use the
+  ## camera. After 8 openings without a picture, only a new start of the program can open one.
+  Camera(name: String)
+  ## `name` for one of FFmpeg's input devices or formats: `Device("lavfi", "testsrc2")` is a
+  ## moving test picture that never ends, `testsrc2=size=640x480:rate=30:duration=5` is one of 5
+  ## seconds, and with `,realtime` behind it the frames come as from a camera.
+  Device(format: String, name: String)
+}
+
+## How a video is read. `READ` is the usual way: `ReadSettings(pixels: Gray8, ..READ)`.
+##
+## The frames are turned into `pixels`, and scaled to `size` if there is one.
+##
+## With `latest`, `next` gives the newest frame, and those that came before it are lost. Without it,
+## `next` gives every frame, so a program that is too slow for a camera falls behind. What does not
+## wait for it then loses frames: a camera, once it is about 34 frames behind on Linux and 2 on
+## macOS, and a network by SRT or by RTSP over UDP, where parts of a frame can be missing too.
+##
+## The `options` are those of FFmpeg for the format and for the decoder, such as
+## `("rtsp_transport", "tcp")`. One that neither has is a `CannotOpen`.
+pub type ReadSettings(
+  pixels: Pixels,
+  size: Option[(Int, Int)],
+  latest: Bool,
+  options: List[(String, String)],
+)
+
+## Every frame, as `Rgb8` and in its own size.
+pub const READ: ReadSettings = ReadSettings(pixels: Rgb8, size: None, latest: False, options: [])
+
+## How a video is written. `WRITE` is the usual way, only without a size:
+## `WriteSettings(size: (1280, 720), ..WRITE)`.
+##
+## An image of another `size` is scaled to it.
+##
+## `rate` is about how many frames a second has. The video says it of itself, and shows its last
+## frame for 1 / `rate`, but each frame is shown at its own time. For 0, which `info` gives when a
+## video does not say, it is 30, and 120 in an AVI. More than 10000, or 1000 in an AVI, is a
+## `CannotOpen`.
+##
+## Some containers do not keep the times, but have places for `rate` frames in a second. An AVI, an
+## Ogg and an MPEG file leave those empty for which there is no frame, so the video keeps its
+## length. But in an Ogg, and in an MPEG file with small frames, FFmpeg reads the first frames after
+## empty places too early, and an AVI starts with its first frame, whatever its time. Y4M, MXF and
+## raw video just put one frame after the other, so with fewer frames than `rate` the video plays
+## too fast. In all of them, `write` fails once the frames are a second behind their times because
+## there are more of them. Only pictures in files of their own have no times at all.
+##
+## An MP4 has no room for a pause of 7 hours, and FFmpeg 6 reads wrong times when there is one of 50
+## minutes. So in a pause of more than 2 minutes, the frame before it is there again every 2 minutes.
+## An AVI and an MP4 refuse a frame that comes 30 days after the last one: its time is that of
+## another clock.
+##
+## `format` is the container (`mp4`, `mpegts`), and `codec` the encoder (`libx265`). Without them,
+## the end of the file name or the start of the URL decides, and the codec is mostly H.264. Two that
+## do not go together, such as an AVI and H.265, are a `CannotOpen`, which leaves the file that was
+## there. `bit_rate` is in bits per second; without it, the encoder keeps to a quality.
+##
+## A stream is made for who watches it now: with H.264 and H.265 no frame waits for a later one, who
+## comes late waits for about 2 seconds (only the option `g` sets the frames between two such
+## starts), and the preset is `veryfast`, which keeps up with a camera but needs more bits than a
+## file.
+##
+## The `options` are those of FFmpeg for the encoder and for the container, such as
+## `("preset", "ultrafast")`. One that neither has is a `CannotOpen`.
+pub type WriteSettings(
+  size: (Int, Int),
+  rate: Float,
+  format: Option[String],
+  codec: Option[String],
+  bit_rate: Option[Int],
+  options: List[(String, String)],
+)
+
+## 30 frames per second, with the container and the codec that fit the target.
+pub const WRITE: WriteSettings = WriteSettings(
+  size: (0, 0),
+  rate: 30.0,
+  format: None,
+  codec: None,
+  bit_rate: None,
+  options: [],
+)
+
+## The size of the images that `next` gives, the frames per second (0 if the video or the camera
+## does not say), and FFmpeg's name of the codec. Of a camera, it is what the driver says: many give
+## fewer frames in the dark.
+pub type Info(width: Int, height: Int, rate: Float, codec: String) derive Eq, Show
+
+## One picture of a video. `time` is in microseconds from the first one, and always increases. A
+## stream that has no times, such as JPEG pictures over HTTP, has those when the pictures came, or,
+## without `latest` in a program that is too slow for it, when they were read.
+pub type Frame(image: Image, time: Int64)
+
+## An open video that is read.
+pub effect Reader {
+  fn info() -> Info
+  ## The next frame, or `None` after the last. After a failure it fails again in the same way.
+  ##
+  ## As with the `ffmpeg` command, a frame that cannot be decoded is left out, one that lacks only a
+  ## part has FFmpeg's guess of it, and a file that was cut off just ends.
+  ##
+  ## A fiber that stops waiting loses no frame: the next call gives it. Of several fibers that ask,
+  ## each gets other frames.
+  ##
+  ## A camera of macOS that gives no more pictures is a failure after 5 seconds, and 10 for the
+  ## first one. On Linux nobody knows whether another one will come. So wait with `Task.timeout`,
+  ## and then close the camera and open it again.
+  suspend fn next() -> Option[Frame] fails ReadFailed
+}
+
+## An open video that is written.
+pub effect Writer {
+  ## Shows `image` from `time` on, in microseconds. The times must increase. An image that is
+  ## refused for its time is left out, and the video goes on.
+  ##
+  ## When a fiber stops waiting for it, the image may still be written.
+  suspend fn write(image: Image, time: Int64) -> () fails WriteFailed
+  ## Writes what is left. A video that is closed without it is finished as well, but then nobody
+  ## learns that it failed.
+  ##
+  ## An SRT stream takes a second more than the `latency` of its URL to finish, because who receives
+  ## it loses what it still holds back when the stream ends.
+  suspend fn finish() -> () fails WriteFailed
+}
+
+## Opens videos.
+pub effect Ffmpeg {
+  suspend handler Read(source: Source, settings: ReadSettings): Reader fails CannotOpen
+  ## `target` is a file, which is replaced, or a URL such as `rtsp://localhost:8554/live`: what has
+  ## `://` in it. `pipe:1` is the standard output. A name like `%04d.png` makes one file per frame.
+  ##
+  ## A signal such as Ctrl-C ends the program without finishing the video. An `.mkv` or a `.ts` can
+  ## still be read then, but an `.mp4` cannot. So record to an `.mkv`. What is lost are the last 60
+  ## frames or so, which the encoder still held: 2 seconds of a camera, but a minute with one frame
+  ## in a second. With the option `("tune", "zerolatency")`, H.264 and H.265 hold none.
+  suspend handler Write(target: String, settings: WriteSettings): Writer fails CannotOpen
+}
+
+# ---- SystemFfmpeg ----
+
+## A video that FFmpeg has open. A thread of its own reads or writes it.
+@external
+type Video
+
+## A frame that was read, why there is none, or the end.
+@external
+type Picture
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_read")
+suspend fn host_read(
+  url: String,
+  format: String,
+  options: Bytes,
+  pixels: Int,
+  width: Int,
+  height: Int,
+  latest: Bool,
+) -> Video
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_write")
+suspend fn host_write(
+  url: String,
+  format: String,
+  options: Bytes,
+  codec: String,
+  width: Int,
+  height: Int,
+  rate: Float,
+  bit_rate: Int,
+) -> Video
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_error")
+fn host_error(v: Video) -> String
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_width")
+fn host_width(v: Video) -> Int
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_height")
+fn host_height(v: Video) -> Int
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_rate")
+fn host_rate(v: Video) -> Float
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_codec")
+fn host_codec(v: Video) -> String
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_next")
+suspend fn host_next(v: Video) -> Picture
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_put")
+suspend fn host_put(
+  v: Video,
+  data: Bytes,
+  pixels: Int,
+  width: Int,
+  height: Int,
+  time: Int64,
+) -> String
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_finish")
+suspend fn host_finish(v: Video) -> String
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_close")
+suspend fn host_close(v: Video) -> ()
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_picture_end")
+fn picture_end(p: Picture) -> Bool
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_picture_error")
+fn picture_error(p: Picture) -> String
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_picture_time")
+fn picture_time(p: Picture) -> Int64
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_picture_width")
+fn picture_width(p: Picture) -> Int
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_picture_height")
+fn picture_height(p: Picture) -> Int
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_picture_data")
+fn picture_data(p: Picture) -> Bytes
+
+@external(c, "./ffmpeg.c", "emela_ffmpeg_picture_free")
+fn picture_free(v: Video, p: Picture) -> ()
+
+## The numbers that `ffmpeg.c` has for the pixels.
+fn number_of(pixels: Pixels) -> Int {
+  pixels match {
+    Gray8 -> 0
+    Rgb8  -> 1
+    Bgr8  -> 2
+  }
+}
+
+## The options as `name NUL value NUL ...`.
+fn encoded(options: List[(String, String)]) -> Bytes {
+  Bytes.encode_utf8(options.map(|(name, value)| "#{name}\u{0}#{value}\u{0}").join(""))
+}
+
+## The URL and the input format. `ffmpeg.c` knows the format of the cameras of the system.
+fn located(source: Source) -> (String, String) {
+  source match {
+    File(path:)            -> ("file:#{path}", "")
+    Url(url:)              -> (url, "")
+    Camera(name:)          -> (name, "camera")
+    Device(format:, name:) -> (name, format)
+  }
+}
+
+## The source as the caller wrote it.
+fn written(source: Source) -> String {
+  source match {
+    File(path:)       -> path
+    Url(url:)         -> url
+    Camera(name:)     -> name
+    Device(name:, ..) -> name
+  }
+}
+
+## Opens videos with the FFmpeg of this machine.
+pub handler SystemFfmpeg: Ffmpeg {
+  handler Read(video: Video, pixels: Pixels): Reader {
+    init(source: Source, settings: ReadSettings) {
+      (url, format) = located(source)
+      (width, height) = settings.size.or((0, 0))
+      video = host_read(
+        url,
+        format,
+        encoded(settings.options),
+        number_of(settings.pixels),
+        width,
+        height,
+        settings.latest,
+      )
+      message = host_error(video)
+      if message != "" {
+        host_close(video)
+        fail CannotOpen(target: written(source), message:)
+      }
+      Self(video:, pixels: settings.pixels)
+    }
+
+    release { host_close(self.video) }
+
+    fn info() {
+      Info(
+        width: host_width(self.video),
+        height: host_height(self.video),
+        rate: host_rate(self.video),
+        codec: host_codec(self.video),
+      )
+    }
+
+    suspend fn next(resume) {
+      p = host_next(self.video)
+      if picture_end(p) {
+        resume(None)
+      } else {
+        message = picture_error(p)
+        width = picture_width(p)
+        height = picture_height(p)
+        time = picture_time(p)
+        data = picture_data(p)
+        picture_free(self.video, p)
+        if message != "" { fail ReadFailed(message:) }
+        Image.from_bytes(width, height, self.pixels, data) match {
+          Some(image) -> resume(Some(Frame(image:, time:)))
+          None        -> panic("a frame of #{width}x#{height} has #{Bytes.size(data)} bytes")
+        }
+      }
+    }
+  }
+
+  handler Write(video: Video): Writer {
+    init(target: String, settings: WriteSettings) {
+      (width, height) = settings.size
+      video = host_write(
+        target,
+        settings.format.or(""),
+        encoded(settings.options),
+        settings.codec.or(""),
+        width,
+        height,
+        settings.rate,
+        settings.bit_rate.or(0),
+      )
+      message = host_error(video)
+      if message != "" {
+        host_close(video)
+        fail CannotOpen(target:, message:)
+      }
+      Self(video:)
+    }
+
+    release { host_close(self.video) }
+
+    suspend fn write(image, time, resume) {
+      pixels = number_of(image.pixels())
+      message = host_put(self.video, image.data(), pixels, image.width(), image.height(), time)
+      if message != "" { fail WriteFailed(message:) }
+      resume(())
+    }
+
+    suspend fn finish(resume) {
+      message = host_finish(self.video)
+      if message != "" { fail WriteFailed(message:) }
+      resume(())
+    }
+  }
+}

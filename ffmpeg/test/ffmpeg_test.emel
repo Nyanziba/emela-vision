@@ -1,0 +1,239 @@
+# FFmpeg makes the pictures here (`Device("lavfi", ...)`), so these tests need no camera and no
+# video. How the pixels compare with those of the `ffmpeg` command is in `check/ffmpeg`.
+
+import Image
+import Image.{Bgr8, Gray8, Image, Pixels, Rgb8}
+import Lib.{
+  CannotOpen,
+  Device,
+  Ffmpeg,
+  File,
+  Frame,
+  READ,
+  ReadFailed,
+  ReadSettings,
+  Reader,
+  Source,
+  SystemFfmpeg,
+  WRITE,
+  WriteFailed,
+  WriteSettings,
+}
+import Std.Bytes.{Bytes}
+import Std.Clock.{Clock}
+import Std.FileSystem.{FileSystem}
+import Std.Process.{Process}
+import Std.Task
+
+## One second of 25 frames that differ.
+const MOVING: Source = Device("lavfi", "testsrc2=size=64x48:rate=25:duration=1")
+
+## A folder for what the tests write.
+const FOLDER: String = "target/test"
+
+fn all(input: use Reader) -> List[Frame] fails ReadFailed {
+  input.next() match {
+    None        -> []
+    Some(frame) -> [frame, ..all(input)]
+  }
+}
+
+fn image(width: Int, height: Int, pixels: Pixels, hex: String) -> Image {
+  data = Bytes.hex(List.range(0, width * height).map(|_| hex).join(""))
+  Image.from_bytes(width, height, pixels, data) match {
+    Some(image) -> image
+    None        -> panic("#{hex} is not a pixel of #{pixels}")
+  }
+}
+
+# ---- Reading ----
+
+@test
+fn every_frame_comes_once_and_at_its_time() {
+  with SystemFfmpeg, input = Ffmpeg.Read(MOVING, READ) {
+    frames = all(input)
+    assert frames.map(|frame| frame.time) == List.range(0, 25).map(|i| Int64.from_int(40000 * i))
+    assert frames.all(|frame| "#{frame.image}" == "Image(64x48 Rgb8)")
+    assert input.next().is_none()
+    assert input.next().is_none()
+  }
+}
+
+@test
+fn the_pixels_are_those_that_were_asked_for() {
+  source = Device("lavfi", "color=c=0xC81E64:size=6x4:rate=1:duration=1,format=gbrp")
+  with SystemFfmpeg {
+    first = |settings| {
+      with input = Ffmpeg.Read(source, settings) { input.next().map(|frame| frame.image) }
+    }
+    assert first(READ) == Some(image(6, 4, Rgb8, "c81e64"))
+    assert first(ReadSettings(pixels: Bgr8, ..READ)) == Some(image(6, 4, Bgr8, "641ec8"))
+    # 0.299 times 200, 0.587 times 30 and 0.114 times 100 make 88.8. FFmpeg may round it down.
+    gray = first(ReadSettings(pixels: Gray8, ..READ))
+    assert gray == Some(image(6, 4, Gray8, "59")) || gray == Some(image(6, 4, Gray8, "58"))
+  }
+}
+
+@test
+fn the_frames_are_scaled_to_the_size() {
+  with SystemFfmpeg, input = Ffmpeg.Read(MOVING, ReadSettings(size: Some((20, 10)), ..READ)) {
+    info = input.info()
+    assert (info.width, info.height, info.rate) == (20, 10, 25.0)
+    assert all(input).all(|frame| "#{frame.image}" == "Image(20x10 Rgb8)")
+  }
+}
+
+@test
+fn who_stops_waiting_loses_no_frame() {
+  slow = Device("lavfi", "testsrc2=size=64x48:rate=5:duration=0.6,realtime")
+  with Process, SystemFfmpeg, input = Ffmpeg.Read(slow, READ) {
+    time = || input.next().map(|frame| frame.time)
+    assert time() == Some(0)
+    assert Task.timeout(10, time) == None
+    assert Task.timeout(10, time) == None
+    assert time() == Some(200000)
+    assert time() == Some(400000)
+    assert time() == None
+  }
+}
+
+@test
+fn latest_leaves_out_what_is_old() {
+  live = Device("lavfi", "testsrc2=size=64x48:rate=50:duration=1,realtime")
+  with Process, SystemFfmpeg, input = Ffmpeg.Read(live, ReadSettings(latest: True, ..READ)) {
+    clock <- Clock
+    first = input.next().map(|frame| frame.time)
+    assert first == Some(0)
+    clock.sleep(500)
+    assert input.next().map(|frame| frame.time > 300000) == Some(True)
+  }
+}
+
+@test
+fn a_file_that_is_not_there_cannot_be_opened() {
+  with SystemFfmpeg {
+    got = {
+      with Ffmpeg.Read(File("no.mp4"), READ) { "opened" }
+    } escape {
+      CannotOpen(target:, message:) -> "#{target}: #{message}"
+    }
+    assert got == "no.mp4: cannot open: No such file or directory"
+  }
+}
+
+# ---- Writing ----
+
+@test
+fn what_is_written_comes_back() {
+  with Process, SystemFfmpeg {
+    path = "#{prepared()}/colors.mkv"
+    # FFV1 loses nothing, and Matroska keeps every time in milliseconds.
+    frames = [
+      (image(6, 4, Rgb8, "ff0000"), 0),
+      (image(6, 4, Rgb8, "00ff00"), 40000),
+      (image(6, 4, Rgb8, "0102fe"), 250000),
+    ]
+    with output = Ffmpeg.Write(path, WriteSettings(size: (6, 4), codec: Some("ffv1"), ..WRITE)) {
+      frames.each(|(image, time)| output.write(image, time))
+      output.finish()
+    }
+    with input = Ffmpeg.Read(File(path), READ) {
+      assert all(input).map(|frame| (frame.image, frame.time)) == frames
+      assert input.info().codec == "ffv1"
+    }
+  }
+}
+
+@test
+fn an_image_of_another_size_is_scaled() {
+  with Process, SystemFfmpeg {
+    path = "#{prepared()}/scaled.mkv"
+    with output = Ffmpeg.Write(path, WriteSettings(size: (12, 8), codec: Some("ffv1"), ..WRITE)) {
+      output.write(image(6, 4, Bgr8, "0a141e"), 0)
+      output.write(image(24, 24, Gray8, "80"), 40000)
+    }
+    # The video is finished without `finish` as well.
+    with input = Ffmpeg.Read(File(path), READ) {
+      assert all(input).map(|frame| frame.image)
+        == [image(12, 8, Rgb8, "1e140a"), image(12, 8, Rgb8, "808080")]
+    }
+  }
+}
+
+@test
+fn the_rate_of_a_video_can_be_that_of_another() {
+  with Process, SystemFfmpeg {
+    folder = prepared()
+    rate_of = |path| with input = Ffmpeg.Read(File(path), READ) { input.info().rate }
+    write = |path, rate| {
+      with output = Ffmpeg.Write(path, WriteSettings(size: (64, 48), rate:, ..WRITE)) {
+        List.range(0, 10).each(|i| {
+          output.write(image(64, 48, Gray8, "40"), Int64.from_int(i) * 100000)
+        })
+        output.finish()
+      }
+      rate_of(path)
+    }
+    # It is about what the video says of itself. The times of the frames are their own.
+    assert write("#{folder}/a.mkv", 10.0) == 10.0
+    ntsc = write("#{folder}/b.mkv", 30000.0 / 1001.0)
+    assert Float.abs(ntsc - 29.97) < 0.001
+    # `info` gives 0 for a video that does not say.
+    assert write("#{folder}/c.mkv", 0.0) > 0.0
+  }
+}
+
+@test
+fn a_time_that_does_not_increase_is_left_out() {
+  with Process, SystemFfmpeg {
+    path = "#{prepared()}/times.mkv"
+    with output = Ffmpeg.Write(path, WriteSettings(size: (64, 48), ..WRITE)) {
+      written = [0, 40000, 40000, 10000, -1, 80000].map(|time| {
+        {
+          output.write(image(64, 48, Gray8, "40"), Int64.from_int(time))
+          True
+        } escape {
+          WriteFailed(_) -> False
+        }
+      })
+      assert written == [True, True, False, False, False, True]
+      output.finish()
+    }
+    with input = Ffmpeg.Read(File(path), READ) {
+      assert all(input).map(|frame| frame.time) == [0, 40000, 80000]
+    }
+  }
+}
+
+@test
+fn a_mistake_in_the_settings_leaves_the_file_as_it_was() {
+  with Process, SystemFfmpeg {
+    fs <- FileSystem
+    path = "#{prepared()}/precious.mp4"
+    fs.write_text(path, "precious")
+    right = WriteSettings(size: (64, 48), ..WRITE)
+    refused = |settings| {
+      {
+        with Ffmpeg.Write(path, settings) { "opened" }
+      } escape {
+        CannotOpen(message:, ..) -> message
+      }
+    }
+    assert refused(WRITE) == "the size of the video is 0x0"
+    rate = "the rate of the video is not a positive number"
+    assert refused(WriteSettings(rate: -1.0, ..right)) == rate
+    assert refused(WriteSettings(rate: 0.0 / 0.0, ..right)) == rate
+    assert refused(WriteSettings(rate: 1.0 / 0.0, ..right)) == rate
+    assert refused(WriteSettings(codec: Some("no"), ..right))
+      == "this FFmpeg has no video encoder `no`"
+    assert refused(WriteSettings(options: [("no", "1")], ..right))
+      == "FFmpeg has no option `no` for this"
+    assert fs.read_text(path) == "precious"
+  }
+}
+
+fn prepared() -> String {
+  fs <- FileSystem
+  fs.create_directory(FOLDER) escape { _ -> panic("cannot create #{FOLDER}") }
+  FOLDER
+}
