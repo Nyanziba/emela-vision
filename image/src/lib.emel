@@ -1,0 +1,78 @@
+# Images: the type that the `ffmpeg` and `opencv` Pomes share.
+#
+# ```emela
+# import Image.{Rgb8}
+# import Std.Bytes
+#
+# # A red pixel, and a blue one on its right.
+# two = Image.from_bytes(2, 1, Rgb8, Bytes.hex("ff00000000ff"))
+# ```
+
+import Std.Bytes.{Bytes}
+
+## What the bytes of a pixel are.
+pub enum Pixels {
+  ## One byte, the brightness: 0 is black and 255 is white.
+  Gray8
+  ## Three bytes: red, green and blue.
+  Rgb8
+  ## Three bytes: blue, green and red. This is the order that OpenCV works in.
+  Bgr8
+} derive Eq, Show
+
+## An image of at least one pixel. The number of its bytes always fits its size: only `from_bytes`
+## makes one.
+pub opaque type Image(columns: Int, rows: Int, kind: Pixels, bytes: Bytes) derive Eq
+
+## The size and the kind of pixels, without the pixels themselves: `Image(1280x720 Rgb8)`.
+impl Image: Show {
+  fn show(image) { "Image(#{image.columns}x#{image.rows} #{image.kind})" }
+}
+
+## The image whose pixels are `data`: those of the top row from left to right, then those of the
+## next row, without gaps. `None` if `data` does not have the bytes of `width` times `height`
+## pixels, or if there is no pixel at all.
+pub fn from_bytes(width: Int, height: Int, pixels: Pixels, data: Bytes) -> Option[Image] {
+  each = bytes_per_pixel(pixels)
+  size = Bytes.size(data)
+  # In 64 bits, because `width` times `height` can be more than an `Int` holds.
+  count = Int64.from_int(width) * Int64.from_int(height)
+  if width > 0 && height > 0 && size % each == 0 && count == Int64.from_int(size / each) {
+    Some(Image(columns: width, rows: height, kind: pixels, bytes: data))
+  } else {
+    None
+  }
+}
+
+## The number of columns.
+pub fn width(image: Image) -> Int { image.columns }
+
+## The number of rows.
+pub fn height(image: Image) -> Int { image.rows }
+
+## What the bytes of a pixel are.
+pub fn pixels(image: Image) -> Pixels { image.kind }
+
+## The pixels, in the order that `from_bytes` takes them.
+pub fn data(image: Image) -> Bytes { image.bytes }
+
+## The number of bytes of one pixel: 1 or 3.
+pub fn bytes_per_pixel(pixels: Pixels) -> Int {
+  pixels match {
+    Gray8 -> 1
+    Rgb8  -> 3
+    Bgr8  -> 3
+  }
+}
+
+## One byte of the pixel in the column `x` from the left and the row `y` from the top, both counted
+## from 0. `channel` is its place in the pixel: for `Rgb8`, 0 is red, 1 is green and 2 is blue.
+## `None` outside the image.
+pub fn at(image: Image, x: Int, y: Int, channel: Int) -> Option[Int] {
+  each = bytes_per_pixel(image.kind)
+  if x < 0 || x >= image.columns || y < 0 || y >= image.rows || channel < 0 || channel >= each {
+    None
+  } else {
+    Bytes.get(image.bytes, (y * image.columns + x) * each + channel)
+  }
+}
