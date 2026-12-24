@@ -1,0 +1,412 @@
+# Small images whose results are known, what is said about wrong arguments, and files. How the
+# results compare with those of OpenCV itself is in `check/opencv`.
+
+import Image
+import Image.{Bgr8, Gray8, Image, Pixels, Rgb8}
+import Lib
+import Lib.{
+  Area,
+  Bmp,
+  CannotRead,
+  CannotWrite,
+  Corners,
+  Cross,
+  Ellipse,
+  ImageFiles,
+  Jpeg,
+  Linear,
+  Mean,
+  Nearest,
+  NotAnImage,
+  Png,
+  Point,
+  Rectangle,
+  SystemImageFiles,
+  Webp,
+}
+import Std.Bytes.{Bytes}
+import Std.Cause
+import Std.Exit
+import Std.FileSystem.{FileSystem}
+import Std.Process.{Process}
+
+## A folder for what the tests write.
+const FOLDER: String = "target/test"
+
+fn image(width: Int, height: Int, pixels: Pixels, hex: String) -> Image {
+  Image.from_bytes(width, height, pixels, Bytes.hex(hex.split(" ").join(""))) match {
+    Some(image) -> image
+    None        -> panic("not #{width}x#{height} pixels of #{pixels}: #{hex}")
+  }
+}
+
+fn plain(width: Int, height: Int, pixels: Pixels, hex: String) -> Image {
+  image(width, height, pixels, List.range(0, width * height).map(|_| hex).join(""))
+}
+
+## A black `Gray8` image with a white rectangle from `left` and `top` on.
+fn box(width: Int, height: Int, left: Int, top: Int, size: Int) -> Image {
+  hex = List.range(0, width * height).map(|i| {
+    (x, y) = (i % width, i / width)
+    if x >= left && x < left + size && y >= top && y < top + size { "ff" } else { "00" }
+  }).join("")
+  image(width, height, Gray8, hex)
+}
+
+## Why `f` stopped the program.
+fn defect(f: fn() -> Image) -> String {
+  Exit.attempt(f) match {
+    Exit.Success(image) -> "gave #{image}"
+    Exit.Failure(cause) -> Cause.to_string(cause)
+  }
+}
+
+# ---- Pixels and sizes ----
+
+@test
+fn convert_changes_the_pixels_and_not_the_picture() {
+  red = plain(2, 1, Rgb8, "c81e64")
+  assert Lib.convert(red, Rgb8) == red
+  assert Lib.convert(red, Bgr8) == plain(2, 1, Bgr8, "641ec8")
+  # 0.299 times 200, 0.587 times 30 and 0.114 times 100 make 88.8.
+  assert Lib.convert(red, Gray8) == plain(2, 1, Gray8, "59")
+  assert Lib.convert(plain(2, 1, Gray8, "59"), Rgb8) == plain(2, 1, Rgb8, "595959")
+}
+
+@test
+fn resize_gives_the_size_that_was_asked_for() {
+  steps = image(4, 2, Gray8, "00 00 64 64  00 00 64 64")
+  assert Lib.resize(steps, 2, 1, Area) == image(2, 1, Gray8, "00 64")
+  assert Lib.resize(steps, 8, 1, Nearest) == image(8, 1, Gray8, "00000000 64646464")
+  assert defect(|| Lib.resize(steps, 0, 5, Linear)) == "defect: resize: an image cannot be 0x5"
+  assert defect(|| Lib.resize(steps, -4, 5, Linear)) == "defect: resize: an image cannot be -4x5"
+  assert defect(|| Lib.resize(steps, 65536, 65536, Linear))
+    == "defect: resize: an image of 65536x65536 is too large"
+}
+
+# ---- Filters ----
+
+@test
+fn a_single_wrong_pixel_is_taken_away() {
+  spot = box(5, 5, 2, 2, 1)
+  black = plain(5, 5, Gray8, "00")
+  assert Lib.median_blur(spot, 3) == black
+  assert Lib.erode(spot, Rectangle, 3) == black
+  assert Lib.dilate(spot, Rectangle, 3) == box(5, 5, 1, 1, 3)
+  assert Lib.dilate(spot, Cross, 3)
+    == image(5, 5, Gray8, "0000000000 0000ff0000 00ffffff00 0000ff0000 0000000000")
+  assert Lib.gaussian_blur(black, 5, 1.2) == black
+}
+
+@test
+fn threshold_is_more_than_the_level() {
+  steps = image(4, 1, Gray8, "00 63 64 ff")
+  assert Lib.threshold(steps, 99) == image(4, 1, Gray8, "00 00 ff ff")
+  assert Lib.threshold(steps, 255) == plain(4, 1, Gray8, "00")
+  assert Lib.threshold(steps, -1) == plain(4, 1, Gray8, "ff")
+  level = Lib.otsu(steps)
+  assert Lib.threshold(steps, level) == image(4, 1, Gray8, "00 00 00 ff")
+  || Lib.threshold(steps, level) == image(4, 1, Gray8, "00 ff ff ff")
+}
+
+@test
+fn canny_finds_the_outline() {
+  edges = Lib.canny(box(20, 20, 5, 5, 10), 50.0, 150.0)
+  assert edges.pixels() == Gray8
+  assert edges.at(10, 10, 0) == Some(0)
+  assert edges.at(1, 1, 0) == Some(0)
+  assert edges.at(10, 4, 0) == Some(255) || edges.at(10, 5, 0) == Some(255)
+}
+
+@test
+fn a_wrong_argument_is_a_defect_with_the_reason() {
+  gray = plain(4, 4, Gray8, "40")
+  color = plain(4, 4, Rgb8, "404040")
+  nan = 0.0 / 0.0
+  assert defect(|| Lib.gaussian_blur(gray, 4, 1.0))
+    == "defect: gaussian_blur: the size 4 is not an odd number"
+  assert defect(|| Lib.gaussian_blur(gray, 0, 0.0))
+    == "defect: gaussian_blur: the size 0 is not an odd number"
+  assert defect(|| Lib.median_blur(gray, -3))
+    == "defect: median_blur: the size -3 is not an odd number"
+  assert defect(|| Lib.adaptive_threshold(gray, Mean, 1, 0.0))
+    == "defect: adaptive_threshold: the size 1 is not an odd number from 3 on"
+  assert defect(|| Lib.gaussian_blur(gray, 3, nan))
+    == "defect: gaussian_blur: sigma is not a finite number"
+  assert defect(|| Lib.canny(gray, nan, 1.0)) == "defect: canny: low is not a finite number"
+  assert defect(|| Lib.dilate(gray, Ellipse, 0)) == "defect: dilate: the size 0 is not positive"
+  assert defect(|| Lib.adaptive_threshold(color, Mean, 3, 0.0))
+    == "defect: adaptive_threshold: the image is not Gray8"
+  assert defect(|| {
+    _ = Lib.otsu(color)
+    color
+  })
+    == "defect: otsu: the image is not Gray8"
+  assert defect(|| {
+    _ = Lib.good_features(gray, 0, 0.1, 1.0)
+    gray
+  })
+    == "defect: good_features: count is 0, and not positive"
+  # What only OpenCV knows is told in its words.
+  assert defect(|| {
+    _ = Lib.good_features(gray, 5, 0.0, 1.0)
+    gray
+  }).contains("qualityLevel > 0")
+  assert defect(|| {
+    _ = Lib.track(gray, color, [])
+    gray
+  })
+    == "defect: track: Image(4x4 Gray8) and Image(4x4 Rgb8) are not alike"
+}
+
+# ---- Perspective ----
+
+@test
+fn perspective_takes_the_corners_to_the_corners() {
+  from = Corners(
+    top_left: Point(10.0, 12.0),
+    top_right: Point(90.0, 5.0),
+    bottom_right: Point(100.0, 80.0),
+    bottom_left: Point(3.0, 70.0),
+  )
+  to = Lib.corners(40, 30)
+  Lib.perspective(from:, to:) match {
+    None -> panic("no perspective")
+    Some(turn) -> {
+      assert is_near(Lib.apply(turn, from.top_left), to.top_left)
+      assert is_near(Lib.apply(turn, from.top_right), to.top_right)
+      assert is_near(Lib.apply(turn, from.bottom_right), to.bottom_right)
+      assert is_near(Lib.apply(turn, from.bottom_left), to.bottom_left)
+    }
+  }
+}
+
+@test
+fn corners_on_a_line_have_no_perspective() {
+  square = Lib.corners(10, 10)
+  corner = |point| Corners(bottom_right: point, ..square)
+  assert Lib.perspective(from: corner(Point(9.0, 0.0)), to: square).is_none()
+  assert Lib.perspective(from: square, to: corner(Point(4.5, 4.5))).is_none()
+  assert Lib.perspective(from: corner(Point(1.0 / 0.0, 3.0)), to: square).is_none()
+  assert Lib.perspective(from: corner(Point(0.0 / 0.0, 3.0)), to: square).is_none()
+  assert Lib.perspective(from: Lib.corners(1, 1), to: square).is_none()
+}
+
+@test
+fn warp_moves_the_picture_and_leaves_black() {
+  right_by_2 = Lib.perspective(
+    from: Lib.corners(4, 4),
+    to: Corners(
+      top_left: Point(2.0, 0.0),
+      top_right: Point(5.0, 0.0),
+      bottom_right: Point(5.0, 3.0),
+      bottom_left: Point(2.0, 3.0),
+    ),
+  )
+  moved = right_by_2.map(|turn| Lib.warp(plain(4, 4, Gray8, "80"), turn, 5, 2, Nearest))
+  assert moved == Some(image(5, 2, Gray8, "0000808080 0000808080"))
+}
+
+# ---- Points to follow ----
+
+@test
+fn a_box_that_moves_is_followed() {
+  before = box(64, 64, 20, 20, 16)
+  after = box(64, 64, 22, 21, 16)
+  corners = Lib.good_features(before, 10, 0.1, 5.0)
+  assert corners.length() == 4
+  moved = Lib.track(before, after, corners)
+  assert List.zip(corners, moved).all(|(from, to)| {
+    to.map(|to| is_near(to, Point(from.x + 2.0, from.y + 1.0))) == Some(True)
+  })
+  assert Lib.good_features(plain(8, 8, Gray8, "80"), 10, 0.1, 5.0) == []
+  assert Lib.track(before, after, []) == []
+}
+
+@test
+fn points_far_outside_are_not_found() {
+  (before, after) = (box(64, 64, 20, 20, 16), box(64, 64, 22, 21, 16))
+  inf = 1.0 / 0.0
+  nan = 0.0 / 0.0
+  points = [
+    Point(-1000.0, 5.0),
+    Point(5.0, 1000.0),
+    Point(1.0e30, 5.0),
+    Point(5.0, -1.0e300),
+    Point(inf, 5.0),
+    Point(5.0, -inf),
+    Point(nan, 5.0),
+    Point(nan, nan),
+  ]
+  assert Lib.track(before, after, points) == points.map(|_| None)
+}
+
+# ---- Files ----
+
+@test
+fn png_and_bmp_keep_every_pixel() {
+  picture = image(3, 2, Rgb8, "ff0000 00ff00 0000ff  010203 fefdfc 808080")
+  assert Lib.decode(Lib.encode(picture, Png), Rgb8) == picture
+  assert Lib.decode(Lib.encode(picture, Bmp), Rgb8) == picture
+  assert Lib.decode(Lib.encode(picture, Png), Bgr8) == Lib.convert(picture, Bgr8)
+  gray = image(3, 1, Gray8, "00 7f ff")
+  assert Lib.decode(Lib.encode(gray, Png), Gray8) == gray
+  # A long and thin one.
+  line = plain(1, 5000, Rgb8, "0a0b0c")
+  assert Lib.decode(Lib.encode(line, Png), Rgb8) == line
+}
+
+@test
+fn encode_leaves_the_image_as_it_was() {
+  picture = image(2, 1, Rgb8, "c81e64 0a141e")
+  first = Lib.encode(picture, Png)
+  assert picture == image(2, 1, Rgb8, "c81e64 0a141e")
+  assert Lib.encode(picture, Png) == first
+}
+
+@test
+fn a_better_quality_takes_more_bytes() {
+  noise = image(
+    16,
+    16,
+    Gray8,
+    List.range(0, 256).map(|i| Bytes.from_list([i * i * 31 % 251]).map(|b| b.to_hex()).or("")).join(
+      "",
+    ),
+  )
+  size = |format| Bytes.size(Lib.encode(noise, format))
+  assert size(Jpeg(quality: 90)) > size(Jpeg(quality: 10))
+  assert size(Webp(quality: 90)) > size(Webp(quality: 10))
+}
+
+@test
+fn what_is_not_an_image_is_refused() {
+  why = |file| {
+    {
+      "#{Lib.decode(file, Rgb8)}"
+    } escape {
+      NotAnImage(message:) -> message
+    }
+  }
+  file = Lib.encode(plain(20, 20, Rgb8, "102030"), Png)
+  assert why(Bytes.empty()) == "there are no bytes"
+  assert why(Bytes.encode_utf8("not an image")) == "OpenCV cannot read this as an image"
+  assert why(Bytes.slice(file, 0, 20)) == "OpenCV cannot read this as an image"
+}
+
+@test
+fn a_photo_is_turned_upright() {
+  # Dark on the left and bright on the right, with the mark of a camera that was held upright: it
+  # is shown after a quarter turn to the right.
+  lying = image(
+    16,
+    8,
+    Gray8,
+    List.range(0, 128).map(|i| if i % 16 < 8 { "10" } else { "f0" }).join(""),
+  )
+  file = Lib.encode(lying, Jpeg(quality: 95))
+  mark = "ffe10022 457869660000 4d4d002a00000008 0001 0112 0003 00000001 00060000 00000000"
+  marked = Bytes.concat(
+    [
+      Bytes.slice(file, 0, 2),
+      Bytes.hex(mark.split(" ").join("")),
+      Bytes.slice(file, 2, Bytes.size(file)),
+    ],
+  )
+  [Gray8, Rgb8].each(|pixels| {
+    photo = Lib.decode(marked, pixels)
+    assert (photo.width(), photo.height()) == (8, 16)
+    assert photo.at(4, 2, 0).map(|value| value < 64) == Some(True)
+    assert photo.at(4, 13, 0).map(|value| value > 192) == Some(True)
+  })
+}
+
+@test
+fn an_image_can_be_too_large_for_a_file() {
+  # 16383 is the most for WebP, and 65535 for JPEG.
+  wide = |width| plain(width, 1, Gray8, "80")
+  size = |file| Lib.decode(file, Gray8).width() escape { NotAnImage(_) -> 0 }
+  assert size(Lib.encode(wide(16383), Webp(quality: 80))) == 16383
+  assert size(Lib.encode(wide(65500), Jpeg(quality: 80))) == 65500
+  refused = |width, format| {
+    defect(|| {
+      _ = Lib.encode(wide(width), format)
+      wide(1)
+    })
+  }
+  assert refused(16384, Webp(quality: 80)).starts_with("defect: encode: ")
+  assert refused(65536, Jpeg(quality: 80)).starts_with("defect: encode: ")
+}
+
+@test
+fn a_file_that_says_that_it_is_huge_is_refused() {
+  # A PNG file of 69 bytes that says that it has 100000 times 100000 pixels.
+  file = Bytes.hex(
+    "89504e470d0a1a0a0000000d49484452000186a0000186a0080200000027309c9f0000000c49444154789c6360a03d00000064000186643c350000000049454e44ae426082",
+  )
+  refused = {
+    "#{Lib.decode(file, Rgb8)}"
+  } escape {
+    NotAnImage(_) -> "refused"
+  }
+  assert refused == "refused"
+}
+
+@test
+fn an_image_is_read_back_from_its_file() {
+  with Process, SystemImageFiles {
+    files <- ImageFiles
+    folder = prepared()
+    picture = image(2, 2, Rgb8, "ff0000 00ff00 0000ff 102030")
+    ["#{folder}/a.png", "#{folder}/日本語 の 名前.png", "#{folder}/B.BMP"].each(|path| {
+      files.write(path, picture)
+      assert files.read(path, Rgb8) == picture
+      # The file is replaced.
+      files.write(path, plain(1, 1, Rgb8, "010203"))
+      assert files.read(path, Rgb8) == plain(1, 1, Rgb8, "010203")
+    })
+  }
+}
+
+@test
+fn a_file_that_cannot_be_used_is_an_error_with_its_path() {
+  with Process, SystemImageFiles {
+    files <- ImageFiles
+    fs <- FileSystem
+    folder = prepared()
+    read = |path| {
+      {
+        "#{files.read(path, Rgb8)}"
+      } escape {
+        CannotRead(path:, message:) -> "#{path}: #{message}"
+      }
+    }
+    write = |path| {
+      {
+        files.write(path, plain(1, 1, Gray8, "00"))
+        "written"
+      } escape {
+        CannotWrite(path:, message:) -> "#{path}: #{message}"
+      }
+    }
+    assert read("#{folder}/no.png") == "#{folder}/no.png: No such file or directory"
+    assert read(folder) == "#{folder}: Is a directory"
+    fs.write_text("#{folder}/text.png", "not an image")
+    assert read("#{folder}/text.png") == "#{folder}/text.png: OpenCV cannot read this as an image"
+    assert write("#{folder}/no/a.png") == "#{folder}/no/a.png: No such file or directory"
+    kind = "the name does not end with the kind of the file, such as `.png`"
+    assert write("#{folder}/text") == "#{folder}/text: #{kind}"
+    assert write("#{folder}/text.") == "#{folder}/text.: #{kind}"
+    assert write("a.b/text") == "a.b/text: #{kind}"
+  }
+}
+
+fn is_near(a: Point, b: Point) -> Bool {
+  Float.abs(a.x - b.x) < 0.1 && Float.abs(a.y - b.y) < 0.1
+}
+
+fn prepared() -> String {
+  fs <- FileSystem
+  fs.create_directory(FOLDER) escape { _ -> panic("cannot create #{FOLDER}") }
+  FOLDER
+}

@@ -1,0 +1,578 @@
+# Works on images with OpenCV: files, colors, sizes, filters, perspective, and points to follow.
+#
+# ```emela
+# import Image.{Gray8, Image}
+# import Opencv
+#
+# fn edges(image: Image) -> Image {
+#   gray = Opencv.convert(image, Gray8)
+#   Opencv.canny(Opencv.gaussian_blur(gray, 5, 1.2), 50.0, 150.0)
+# }
+# ```
+#
+# Everything here gives a new image and leaves the old one as it is. An argument that OpenCV does
+# not take, such as a blur of an even size, is a defect with the reason.
+#
+# The C compiler needs the flags that `flags.sh` prints in `EMELA_CC_ARGS` (see the README).
+
+import Image
+import Image.{Bgr8, Gray8, Image, Pixels, Rgb8}
+import Std.Bytes.{Bytes}
+
+# ---- Pixels and sizes ----
+
+## The same picture in other pixels. Gray is 0.299 red, 0.587 green and 0.114 blue.
+pub fn convert(image: Image, pixels: Pixels) -> Image {
+  if image.pixels() == pixels {
+    image
+  } else {
+    made(
+      "convert",
+      host_convert(
+        image.data(),
+        image.width(),
+        image.height(),
+        number_of(image.pixels()),
+        number_of(pixels),
+      ),
+      image.width(),
+      image.height(),
+      pixels,
+    )
+  }
+}
+
+## How the pixels between those of the old image are found.
+pub enum Interpolation {
+  ## The nearest pixel: the fastest, with steps at the edges.
+  Nearest
+  ## Between the 4 pixels around.
+  Linear
+  ## Between the 16 pixels around: the sharpest when an image becomes larger.
+  Cubic
+  ## The mean of the old pixels under the new one: the best when an image becomes smaller. `warp`
+  ## takes `Linear` instead.
+  Area
+} derive Eq, Show
+
+## The whole image in another size.
+pub fn resize(image: Image, width: Int, height: Int, interpolation: Interpolation) -> Image {
+  result = host_resize(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    width,
+    height,
+    interpolation_number(interpolation),
+  )
+  made("resize", result, width, height, image.pixels())
+}
+
+# ---- Filters ----
+
+## A blur of `size` times `size` pixels, an odd number, with the weights of the normal distribution
+## of the deviation `sigma`. If one of them is 0, it follows from the other.
+pub fn gaussian_blur(image: Image, size: Int, sigma: Float) -> Image {
+  result = host_gaussian_blur(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    size,
+    sigma,
+  )
+  like("gaussian_blur", result, image)
+}
+
+## The middle value of the `size` times `size` pixels around each one, an odd number: it takes away
+## single wrong pixels and keeps the edges.
+pub fn median_blur(image: Image, size: Int) -> Image {
+  result = host_median_blur(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    size,
+  )
+  like("median_blur", result, image)
+}
+
+## 255 where a value is more than `level`, and 0 elsewhere.
+pub fn threshold(image: Image, level: Int) -> Image {
+  result = host_threshold(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    level,
+  )
+  like("threshold", result, image)
+}
+
+## The `level` for `threshold` that divides a `Gray8` image best into dark and bright, by the method
+## of Otsu.
+pub fn otsu(image: Image) -> Int {
+  result = host_otsu(image.data(), image.width(), image.height(), number_of(image.pixels()))
+  Bytes.get(content("otsu", result), 0).or(0)
+}
+
+## What the pixels around a pixel weigh.
+pub enum Average {
+  ## All of them the same.
+  Mean
+  ## Those that are near more than the others.
+  Gaussian
+} derive Eq, Show
+
+## 255 where a `Gray8` image is brighter than the average of the `size` times `size` pixels around,
+## an odd number, less `offset`, and 0 elsewhere. For a page that is lit unevenly.
+pub fn adaptive_threshold(image: Image, average: Average, size: Int, offset: Float) -> Image {
+  result = host_adaptive_threshold(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    average match {
+      Mean     -> 0
+      Gaussian -> 1
+    },
+    size,
+    offset,
+  )
+  like("adaptive_threshold", result, image)
+}
+
+## The edges, as a `Gray8` image that is 255 on them and 0 elsewhere. An edge begins where the
+## brightness changes by more than `high`, and goes on while it does by more than `low`.
+pub fn canny(image: Image, low: Float, high: Float) -> Image {
+  result = host_canny(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    low,
+    high,
+  )
+  made("canny", result, image.width(), image.height(), Gray8)
+}
+
+## Which of the `size` times `size` pixels around a pixel count.
+pub enum Shape { Rectangle, Ellipse, Cross } derive Eq, Show
+
+## The largest value around each pixel: what is bright grows, and small holes close.
+pub fn dilate(image: Image, shape: Shape, size: Int) -> Image {
+  result = host_dilate(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    shape_number(shape),
+    size,
+  )
+  like("dilate", result, image)
+}
+
+## The smallest value around each pixel: what is bright shrinks, and small spots vanish.
+pub fn erode(image: Image, shape: Shape, size: Int) -> Image {
+  result = host_erode(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    shape_number(shape),
+    size,
+  )
+  like("erode", result, image)
+}
+
+# ---- Perspective ----
+
+## A place in an image, in pixels to the right and down from the center of the first pixel.
+pub type Point(x: Float, y: Float) derive Eq, Show
+
+## The corners of something flat, as they are seen in an image.
+pub type Corners(top_left: Point, top_right: Point, bottom_right: Point, bottom_left: Point)
+  derive Eq, Show
+
+## The corners of an image of this size.
+pub fn corners(width: Int, height: Int) -> Corners {
+  right = Float.from_int(width - 1)
+  bottom = Float.from_int(height - 1)
+  Corners(
+    top_left: Point(0.0, 0.0),
+    top_right: Point(right, 0.0),
+    bottom_right: Point(right, bottom),
+    bottom_left: Point(0.0, bottom),
+  )
+}
+
+## Where each point goes when something flat is seen from another side: a matrix of 3 by 3 numbers.
+pub opaque type Perspective(rows: Bytes)
+
+## The one that takes the corners `from` to the corners `to`. `None` if three of the corners lie on
+## a line, because then there is none, or it cannot be turned back.
+#
+# A page that lies askew in `photo`, as it is seen from above:
+#
+# ```emela
+# Opencv.perspective(from: page, to: Opencv.corners(210, 297))
+#   |> Option.map(|p| Opencv.warp(photo, p, 210, 297, Linear))
+# ```
+pub fn perspective(from: Corners, to: Corners) -> Option[Perspective] {
+  if is_flat(from) || is_flat(to) {
+    None
+  } else {
+    points = List.append(listed(from), listed(to))
+    Some(Perspective(content("perspective", host_perspective(encoded(points)))))
+  }
+}
+
+## Where `point` goes.
+pub fn apply(perspective: Perspective, point: Point) -> Point {
+  at = |i| host_number(perspective.rows, 8 * i)
+  scale = at(6) * point.x + at(7) * point.y + at(8)
+  Point(
+    x: (at(0) * point.x + at(1) * point.y + at(2)) / scale,
+    y: (at(3) * point.x + at(4) * point.y + at(5)) / scale,
+  )
+}
+
+## The image as it looks after `perspective`, cut to `width` times `height`. It is black where
+## there was nothing.
+pub fn warp(
+  image: Image,
+  perspective: Perspective,
+  width: Int,
+  height: Int,
+  interpolation: Interpolation,
+) -> Image {
+  result = host_warp(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    perspective.rows,
+    width,
+    height,
+    interpolation_number(interpolation),
+  )
+  made("warp", result, width, height, image.pixels())
+}
+
+# ---- Points to follow ----
+
+## The corners in a `Gray8` image that are the easiest to find again (by the method of Shi and
+## Tomasi), the best first, and at most `count`. Those with less than `quality` times the strength
+## of the best are left out, such as 0.01, and so are those nearer than `distance` pixels to a
+## better one.
+pub fn good_features(image: Image, count: Int, quality: Float, distance: Float) -> List[Point] {
+  result = host_good_features(
+    image.data(),
+    image.width(),
+    image.height(),
+    number_of(image.pixels()),
+    count,
+    quality,
+    distance,
+  )
+  numbers = content("good_features", result)
+  List.range(0, Bytes.size(numbers) / 16).map(|i| {
+    Point(x: host_number(numbers, 16 * i), y: host_number(numbers, 16 * i + 8))
+  })
+}
+
+## Where the `points` of `before` are in `after`, the next image of the same size (by the method of
+## Lucas and Kanade). `None` for a point that cannot be found again.
+pub fn track(before: Image, after: Image, points: List[Point]) -> List[Option[Point]] {
+  same_size = before.width() == after.width() && before.height() == after.height()
+  if !same_size || before.pixels() != after.pixels() {
+    panic("track: #{before} and #{after} are not alike")
+  }
+  result = host_track(
+    before.data(),
+    after.data(),
+    before.width(),
+    before.height(),
+    number_of(before.pixels()),
+    encoded(points),
+  )
+  numbers = content("track", result)
+  List.range(0, Bytes.size(numbers) / 24).map(|i| {
+    if host_number(numbers, 24 * i) == 1.0 {
+      Some(Point(x: host_number(numbers, 24 * i + 8), y: host_number(numbers, 24 * i + 16)))
+    } else {
+      None
+    }
+  })
+}
+
+# ---- Files ----
+
+## The bytes are not an image that OpenCV can read.
+pub error NotAnImage(message: String) derive Show
+
+## The image in the bytes of a file, such as PNG or JPEG. It is turned upright if the file says how.
+pub fn decode(file: Bytes, pixels: Pixels) -> Image fails NotAnImage {
+  result = host_decode(file, number_of(pixels))
+  if Bytes.get(result, 0) != Some(0) { fail NotAnImage(message: failure(result)) }
+  width = int_at(result, 1)
+  height = int_at(result, 5)
+  made("decode", Bytes.slice(result, 9, Bytes.size(result)), width, height, pixels)
+}
+
+## The kind of an image file.
+pub enum Format {
+  ## Every pixel stays as it is.
+  Png
+  ## Every pixel stays as it is, in a larger file than that of `Png`.
+  Bmp
+  ## Smaller, and a little different. The `quality` is from 0 to 100.
+  Jpeg(quality: Int)
+  ## Smaller than `Jpeg`. The `quality` is from 1 to 100.
+  Webp(quality: Int)
+} derive Eq, Show
+
+## The bytes of a file with the image.
+pub fn encode(image: Image, format: Format) -> Bytes {
+  (name, quality) = format match {
+    Png            -> (".png", -1)
+    Bmp            -> (".bmp", -1)
+    Jpeg(quality:) -> (".jpg", quality)
+    Webp(quality:) -> (".webp", quality)
+  }
+  content("encode", encoded_as(image, name, quality))
+}
+
+## An image cannot be read from `path`.
+pub error CannotRead(path: String, message: String) derive Show
+
+## An image cannot be written to `path`.
+pub error CannotWrite(path: String, message: String) derive Show
+
+## Image files.
+pub effect ImageFiles {
+  ## The image in the file at `path`, as `decode` gives it.
+  fn read(path: String, pixels: Pixels) -> Image fails CannotRead
+  ## Creates the file or replaces it. The end of `path` chooses the format, such as `.png`, `.jpg`
+  ## or `.webp`, with the quality that OpenCV takes.
+  fn write(path: String, image: Image) -> () fails CannotWrite
+}
+
+## The files of this machine.
+pub handler SystemImageFiles: ImageFiles {
+  fn read(path, pixels) {
+    file = host_load(path)
+    if Bytes.get(file, 0) != Some(0) { fail CannotRead(path:, message: failure(file)) }
+    decode(Bytes.slice(file, 1, Bytes.size(file)), pixels) escape {
+      NotAnImage(message:) -> fail CannotRead(path:, message:)
+    }
+  }
+
+  fn write(path, image) {
+    file = encoded_as(image, path, -1)
+    if Bytes.get(file, 0) != Some(0) { fail CannotWrite(path:, message: failure(file)) }
+    saved = host_save(path, Bytes.slice(file, 1, Bytes.size(file)))
+    if Bytes.get(saved, 0) != Some(0) { fail CannotWrite(path:, message: failure(saved)) }
+  }
+}
+
+# ---- What opencv.cpp takes and gives ----
+
+fn number_of(pixels: Pixels) -> Int {
+  pixels match {
+    Gray8 -> 0
+    Rgb8  -> 1
+    Bgr8  -> 2
+  }
+}
+
+fn interpolation_number(interpolation: Interpolation) -> Int {
+  interpolation match {
+    Nearest -> 0
+    Linear  -> 1
+    Cubic   -> 2
+    Area    -> 3
+  }
+}
+
+fn shape_number(shape: Shape) -> Int {
+  shape match {
+    Rectangle -> 0
+    Ellipse   -> 1
+    Cross     -> 2
+  }
+}
+
+## The image that `result` has the pixels of. If it does not have as many as it should, it is the
+## text of a failure.
+fn made(name: String, result: Bytes, width: Int, height: Int, pixels: Pixels) -> Image {
+  Image.from_bytes(width, height, pixels, result) match {
+    Some(image) -> image
+    None        -> panic("#{name}: #{Bytes.decode_utf8(result).or("a failure without a text")}")
+  }
+}
+
+fn like(name: String, result: Bytes, image: Image) -> Image {
+  made(name, result, image.width(), image.height(), image.pixels())
+}
+
+## What is behind the first byte of a result, which is 0 unless it failed.
+fn content(name: String, result: Bytes) -> Bytes {
+  if Bytes.get(result, 0) != Some(0) { panic("#{name}: #{failure(result)}") }
+  Bytes.slice(result, 1, Bytes.size(result))
+}
+
+fn failure(result: Bytes) -> String {
+  Bytes.decode_utf8(Bytes.slice(result, 1, Bytes.size(result))).or("a failure without a text")
+}
+
+fn encoded_as(image: Image, name: String, quality: Int) -> Bytes {
+  host_encode(image.data(), image.width(), image.height(), number_of(image.pixels()), name, quality)
+}
+
+fn encoded(points: List[Point]) -> Bytes {
+  Bytes.concat(points.map(|point| host_point(point.x, point.y)))
+}
+
+fn listed(corners: Corners) -> List[Point] {
+  [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left]
+}
+
+fn int_at(data: Bytes, at: Int) -> Int {
+  part = |i| Int.shift_left(Bytes.get(data, at + i).or(0), 8 * i)
+  part(0) + part(1) + part(2) + part(3)
+}
+
+## Whether three of the corners lie on a line, or as good as that.
+fn is_flat(corners: Corners) -> Bool {
+  Corners(top_left: a, top_right: b, bottom_right: c, bottom_left: d) = corners
+  is_line(a, b, c) || is_line(b, c, d) || is_line(c, d, a) || is_line(d, a, b)
+}
+
+fn is_line(a: Point, b: Point, c: Point) -> Bool {
+  area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+  square = |p: Point, q: Point| (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)
+  size = square(a, b) + square(a, c)
+  # Written so that it is also true when one of the numbers is not finite.
+  !(Float.abs(area) > 0.000001 * size)
+}
+
+@external(c, "./flags.c", "emela_opencv_convert")
+fn host_convert(data: Bytes, width: Int, height: Int, from: Int, to: Int) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_resize")
+fn host_resize(
+  data: Bytes,
+  width: Int,
+  height: Int,
+  pixels: Int,
+  new_width: Int,
+  new_height: Int,
+  interpolation: Int,
+) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_gaussian_blur")
+fn host_gaussian_blur(
+  data: Bytes,
+  width: Int,
+  height: Int,
+  pixels: Int,
+  size: Int,
+  sigma: Float,
+) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_median_blur")
+fn host_median_blur(data: Bytes, width: Int, height: Int, pixels: Int, size: Int) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_threshold")
+fn host_threshold(data: Bytes, width: Int, height: Int, pixels: Int, level: Int) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_otsu")
+fn host_otsu(data: Bytes, width: Int, height: Int, pixels: Int) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_adaptive_threshold")
+fn host_adaptive_threshold(
+  data: Bytes,
+  width: Int,
+  height: Int,
+  pixels: Int,
+  average: Int,
+  size: Int,
+  offset: Float,
+) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_canny")
+fn host_canny(data: Bytes, width: Int, height: Int, pixels: Int, low: Float, high: Float) -> Bytes
+  uses {}
+
+@external(c, "./flags.c", "emela_opencv_dilate")
+fn host_dilate(data: Bytes, width: Int, height: Int, pixels: Int, shape: Int, size: Int) -> Bytes
+  uses {}
+
+@external(c, "./flags.c", "emela_opencv_erode")
+fn host_erode(data: Bytes, width: Int, height: Int, pixels: Int, shape: Int, size: Int) -> Bytes
+  uses {}
+
+@external(c, "./flags.c", "emela_opencv_perspective")
+fn host_perspective(points: Bytes) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_warp")
+fn host_warp(
+  data: Bytes,
+  width: Int,
+  height: Int,
+  pixels: Int,
+  matrix: Bytes,
+  new_width: Int,
+  new_height: Int,
+  interpolation: Int,
+) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_good_features")
+fn host_good_features(
+  data: Bytes,
+  width: Int,
+  height: Int,
+  pixels: Int,
+  count: Int,
+  quality: Float,
+  distance: Float,
+) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_track")
+fn host_track(
+  before: Bytes,
+  after: Bytes,
+  width: Int,
+  height: Int,
+  pixels: Int,
+  points: Bytes,
+) -> Bytes uses {}
+
+## The 16 bytes of two numbers.
+@external(c, "./flags.c", "emela_opencv_point")
+fn host_point(x: Float, y: Float) -> Bytes uses {}
+
+## The number in the 8 bytes from `at` on.
+@external(c, "./flags.c", "emela_opencv_number")
+fn host_number(data: Bytes, at: Int) -> Float uses {}
+
+@external(c, "./flags.c", "emela_opencv_decode")
+fn host_decode(file: Bytes, pixels: Int) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_encode")
+fn host_encode(
+  data: Bytes,
+  width: Int,
+  height: Int,
+  pixels: Int,
+  name: String,
+  quality: Int,
+) -> Bytes uses {}
+
+@external(c, "./flags.c", "emela_opencv_load")
+fn host_load(path: String) -> Bytes
+
+@external(c, "./flags.c", "emela_opencv_save")
+fn host_save(path: String, data: Bytes) -> Bytes
