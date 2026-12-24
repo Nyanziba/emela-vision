@@ -1,0 +1,183 @@
+# Prints a line for each case through the `opencv` Pome, as `direct.cpp` does without it (`run.sh`).
+#
+#     main FOLDER
+
+import Image
+import Image.{Bgr8, Gray8, Image, Pixels, Rgb8}
+import Opencv
+import Opencv.{
+  Area,
+  Bmp,
+  CannotRead,
+  Corners,
+  Cross,
+  Cubic,
+  Ellipse,
+  Format,
+  Gaussian,
+  ImageFiles,
+  Jpeg,
+  Linear,
+  Mean,
+  Nearest,
+  Png,
+  Point,
+  Rectangle,
+  SystemImageFiles,
+  Webp,
+}
+import Std.Bytes.{Bytes}
+import Std.Console.{Console}
+import Std.Exit
+import Std.Process.{Args, Process}
+
+const SIZES: List[(Int, Int)] = [(1, 1), (1, 7), (7, 1), (5, 3), (64, 48), (321, 181)]
+
+fn main() {
+  with Process, SystemImageFiles {
+    args <- Args
+    args.list() match {
+      [folder] -> SIZES.each(|(width, height)| compare(folder, width, height))
+      _        -> panic("usage: main FOLDER")
+    }
+  }
+}
+
+fn compare(folder: String, width: Int, height: Int) -> () uses { Console, ImageFiles } {
+  files <- ImageFiles
+  at = "#{width}x#{height}"
+  open = |name, pixels| {
+    files.read("#{folder}/#{name}.png", pixels) escape {
+      CannotRead(message:, ..) -> panic("#{name}: #{message}")
+    }
+  }
+  w = Float.from_int(width)
+  h = Float.from_int(height)
+  from = Corners(
+    top_left: Point(0.0, 0.0),
+    top_right: Point(w, 1.0),
+    bottom_right: Point(w - 0.5, h),
+    bottom_left: Point(1.0, h - 0.25),
+  )
+  turn = Opencv.perspective(from:, to: Opencv.corners(40, 30)) match {
+    Some(turn) -> turn
+    None       -> panic("no perspective for #{at}")
+  }
+  ways = [Nearest, Linear, Cubic, Area]
+
+  [Gray8, Rgb8, Bgr8].each(|pixels| {
+    image = open(at, pixels)
+    on = "#{at} #{pixels}"
+    show("read #{on}", || line_of(image))
+    [Gray8, Rgb8, Bgr8].each(|other| {
+      show("convert #{on} #{other}", || line_of(Opencv.convert(image, other)))
+    })
+    [(1, 1), (10, 7), (400, 300)].each(|(x, y)| {
+      ways.each(|way| {
+        show("resize #{on} #{x}x#{y} #{way}", || line_of(Opencv.resize(image, x, y, way)))
+      })
+    })
+    [(5, 1.2), (0, 2.0), (3, 0.0), (31, -1.0), (4, 1.0), (0, 0.0)].each(|(size, sigma)| {
+      show("gaussian_blur #{on} #{size} #{sigma}", || {
+        line_of(Opencv.gaussian_blur(image, size, sigma))
+      })
+    })
+    [1, 3, 5, 9, 4, 0, -3].each(|size| {
+      show("median_blur #{on} #{size}", || line_of(Opencv.median_blur(image, size)))
+    })
+    [-1, 0, 100, 254, 255, 300].each(|level| {
+      show("threshold #{on} #{level}", || line_of(Opencv.threshold(image, level)))
+    })
+    [(50.0, 150.0), (0.0, 0.0), (200.0, 20.0)].each(|(low, high)| {
+      show("canny #{on} #{low} #{high}", || line_of(Opencv.canny(image, low, high)))
+    })
+    [Rectangle, Ellipse, Cross].each(|shape| {
+      [1, 3, 4, 7].each(|size| {
+        show("dilate #{on} #{shape} #{size}", || line_of(Opencv.dilate(image, shape, size)))
+        show("erode #{on} #{shape} #{size}", || line_of(Opencv.erode(image, shape, size)))
+      })
+    })
+    ways.each(|way| {
+      show("warp #{on} #{way}", || line_of(Opencv.warp(image, turn, 40, 30, way)))
+    })
+    [Png, Bmp, Jpeg(quality: 90), Webp(quality: 80)].each(|format| {
+      show("encode #{on} #{format}", || {
+        file = Opencv.encode(image, format)
+        "#{Bytes.size(file)} #{adler32(file)}"
+      })
+    })
+  })
+
+  show("apply #{at}", || {
+    [Point(0.0, 0.0), Point(10.5, 3.25), Point(w, h)].map(|point| {
+      went = Opencv.apply(turn, point)
+      # OpenCV gives them in 32 bits.
+      "(#{Float.round(went.x * 1000.0)}, #{Float.round(went.y * 1000.0)}) "
+    }).join("")
+  })
+
+  gray = open(at, Gray8)
+  next = open("#{at}.next", Gray8)
+  show("otsu #{at}", || "#{Opencv.otsu(gray)}")
+  [Mean, Gaussian].each(|average| {
+    [(11, 2.0), (3, -1.5), (4, 0.0), (1, 0.0)].each(|(size, offset)| {
+      show("adaptive_threshold #{at} #{average} #{size} #{offset}", || {
+        line_of(Opencv.adaptive_threshold(gray, average, size, offset))
+      })
+    })
+  })
+  [(100, 0.01, 5.0), (3, 0.1, 0.0), (10, 0.0, 1.0), (10, 0.1, -1.0)].each(
+    |(count, quality, distance)| {
+      show("good_features #{at} #{count} #{quality} #{distance}", || {
+        Opencv.good_features(gray, count, quality, distance).map(|point| text_of(point)).join("")
+      })
+    },
+  )
+  points = [
+    Point(-5.0, -5.0),
+    Point(w + 100.0, 3.0),
+    Point(0.0, 0.0),
+    Point(w - 1.0, h - 1.0),
+    ..Opencv.good_features(gray, 100, 0.01, 5.0),
+  ]
+  show("track #{at}", || {
+    Opencv.track(gray, next, points).map(|found| {
+      found match {
+        Some(point) -> text_of(point)
+        None        -> "None "
+      }
+    }).join("")
+  })
+}
+
+fn show(name: String, result: fn() -> String) -> () uses { Console } {
+  console <- Console
+  text = Exit.attempt(result) match {
+    Exit.Success(text) -> text
+    # The words can differ. `opencv/test` is about them.
+    Exit.Failure(_)    -> "refused"
+  }
+  console.print_line("#{name}: #{text}")
+}
+
+fn line_of(image: Image) -> String {
+  channels = Image.bytes_per_pixel(image.pixels())
+  "#{image.width()}x#{image.height()}x#{channels} #{adler32(image.data())}"
+}
+
+fn text_of(point: Point) -> String { "(#{point.x}, #{point.y}) " }
+
+## The Adler-32 of the bytes, started from 0.
+fn adler32(data: Bytes) -> String {
+  loop go(i: 0, a: 0, b: 0) {
+    Bytes.get(data, i) match {
+      Some(byte) -> {
+        next = (a + byte) % 65521
+        go(i + 1, next, (b + next) % 65521)
+      }
+      None -> {
+        Bytes.from_list([b / 256, b % 256, a / 256, a % 256]).map(|sum| sum.to_hex()).or("")
+      }
+    }
+  }
+}

@@ -1,0 +1,465 @@
+# A command that reads and writes videos through the `ffmpeg` Pome, for comparing it with the
+# `ffmpeg` command (`run.sh`).
+#
+#     main copy FROM TO [NAME=VALUE ...]
+#     main info FROM [NAME=VALUE ...]
+#     main frames FROM [NAME=VALUE ...]
+#     main take COUNT FROM [NAME=VALUE ...]
+#     main timeout MS FROM [NAME=VALUE ...]
+#     main both A B
+#     main patient MS FROM [NAME=VALUE ...]
+#     main rush MS FROM [NAME=VALUE ...]
+#     main pass MS FROM [NAME=VALUE ...]
+#     main slow MS FROM [NAME=VALUE ...]
+#     main again FROM [NAME=VALUE ...]
+#     main times TO TIME,TIME,... [NAME=VALUE ...]
+#     main hasty MS FROM TO [NAME=VALUE ...]
+#     main opening MS TO [NAME=VALUE ...]
+#
+# FROM is a file, a URL (with `url@@` in front if it has no `://`), `camera@@NAME`, or
+# `FORMAT@@NAME` for one of FFmpeg's inputs. The names `pixels`, `size`, `latest`, `out_size`,
+# `rate`, `codec`, `format` and `bit_rate` are those of the settings, and `in.NAME` and `out.NAME`
+# are options of FFmpeg. `frames` prints the time, the size and the sum (that of FFmpeg's
+# `framecrc`) of each frame. `patient` is `frames` that waits only MS for each frame and then asks
+# again, and `slow` sleeps MS after each one. `again` goes on asking after the end or a failure.
+# `times` writes a gray image at each of the times, in microseconds (or `28800s33` for 33 of them after
+# 28800 seconds). `hasty` is `copy` that gives each frame only MS to be written.
+#
+# `take`, and `copy` with `count`, are for cameras, whose videos do not end: they stop after that
+# many frames. `take` prints the milliseconds from the start until the video was open, until each
+# frame came, and until the video was closed. A frame of at most 32x32 is printed with its bytes,
+# and not with their sum. With `rest`, the program sleeps that many milliseconds after each frame.
+#
+# `rush` is `frames` with two fibers for all frames but the first. In each round both are stopped
+# after MS in which the program computes, so that frames come while no fiber can run. The round and
+# the name of the fiber are in front of each line. In `pass`, one of two fibers that wait for the
+# second frame is stopped in this way, and the other one must get the frame: it prints when.
+#
+# `timeout` and `opening` give up to read FROM, or to open TO, after MS. They do it twice: nothing
+# of the first time may be in the way of the second.
+
+import Ffmpeg.{
+  Camera,
+  CannotOpen,
+  Device,
+  Ffmpeg,
+  File,
+  Frame,
+  READ,
+  ReadFailed,
+  ReadSettings,
+  Reader,
+  Source,
+  SystemFfmpeg,
+  Url,
+  WRITE,
+  WriteFailed,
+  WriteSettings,
+  Writer,
+}
+import Image
+import Image.{Bgr8, Gray8, Image, Rgb8}
+import Std.Bytes.{Bytes}
+import Std.Clock.{Clock}
+import Std.Console.{Console}
+import Std.Process.{Args, Process}
+import Std.Task
+
+fn main() {
+  with Process, SystemFfmpeg {
+    args <- Args
+    console <- Console
+    clock <- Clock
+    args.list() match {
+      ["copy", from, to, ..rest] -> {
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          info = input.info()
+          with output = Ffmpeg.Write(to, writing(rest, (info.width, info.height))) {
+            count = copy(input, output, value(rest, "count").map(|text| number(text)), 0)
+            output.finish()
+            console.print_line("#{count}")
+          }
+        }
+      }
+      ["info", from, ..rest] -> {
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          console.print_line("#{input.info()}")
+        }
+      }
+      ["frames", from, ..rest] -> {
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          loop go() {
+            input.next() match {
+              None -> ()
+              Some(frame) -> {
+                console.print_line(line_of(frame))
+                go()
+              }
+            }
+          }
+        }
+      }
+      ["take", count, from, ..rest] -> {
+        start = clock.now()
+        since = || clock.now().since(start).to_milliseconds()
+        ms = value(rest, "rest").map(|text| number(text)).or(0)
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          console.print_line("#{since()} #{input.info()}")
+          loop go(left: number(count)) {
+            if left > 0 {
+              input.next() match {
+                None -> ()
+                Some(frame) -> {
+                  small = frame.image.width() <= 32 && frame.image.height() <= 32
+                  text = if small { frame.image.data().to_hex() } else { line_of(frame) }
+                  console.print_line("#{since()} #{frame.time} #{text}")
+                  clock.sleep(ms)
+                  go(left - 1)
+                }
+              }
+            }
+          }
+        }
+        console.print_line("#{since()} closed")
+      }
+      ["patient", ms, from, ..rest] -> {
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          loop go(late: 0) {
+            Task.timeout(number(ms), || input.next()) match {
+              None       -> go(late + 1)
+              Some(None) -> console.print_error_line("#{late} timeouts")
+              Some(Some(frame)) -> {
+                console.print_line(line_of(frame))
+                go(late)
+              }
+            }
+          }
+        }
+      }
+      ["rush", ms, from, ..rest] -> {
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          input.next() match {
+            None        -> ()
+            Some(frame) -> console.print_line("0 a #{line_of(frame)}")
+          }
+          loop go(rounds: 1) {
+            ended = Task.race(
+              [
+                || {
+                  Task.both(|| print_all(input, "#{rounds} a"), || print_all(input, "#{rounds} b"))
+                  True
+                },
+                || {
+                  # Both fibers wait once this one goes on.
+                  clock.sleep(0)
+                  compute(number(ms))
+                  False
+                },
+              ],
+            )
+            if ended { console.print_error_line("#{rounds} rounds") } else { go(rounds + 1) }
+          }
+        }
+      }
+      ["pass", ms, from, ..rest] -> {
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          input.next()
+          start = clock.now()
+          Task.both(
+            || Task.race(
+              [
+                || {
+                  input.next()
+                  console.print_line("the first one got it")
+                },
+                || {
+                  clock.sleep(0)
+                  compute(number(ms))
+                },
+              ],
+            ),
+            # A fiber in a fiber starts later, so this one asks after the other.
+            || Task.all(
+              [
+                || {
+                  input.next() match {
+                    None -> console.print_line("the end")
+                    Some(frame) -> {
+                      console.print_line("#{frame.time} after #{clock.now().since(start)}")
+                    }
+                  }
+                },
+              ],
+            ),
+          )
+          ()
+        }
+      }
+      ["slow", ms, from, ..rest] -> {
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          loop go() {
+            input.next() match {
+              None -> ()
+              Some(frame) -> {
+                console.print_line(line_of(frame))
+                clock.sleep(number(ms))
+                go()
+              }
+            }
+          }
+        }
+      }
+      ["again", from, ..rest] -> {
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          loop go(frames: 0, ends: 0) {
+            if ends < 3 {
+              got = {
+                input.next() match {
+                  None    -> "the end"
+                  Some(_) -> ""
+                }
+              } escape {
+                ReadFailed(message:) -> "failed: #{message}"
+              }
+              if got == "" {
+                go(frames + 1, ends)
+              } else {
+                console.print_line("#{frames} #{got}")
+                go(frames, ends + 1)
+              }
+            }
+          }
+        }
+      }
+      ["times", to, times, ..rest] -> {
+        with output = Ffmpeg.Write(to, writing(rest, (64, 48))) {
+          times.split(",").each(|text| {
+            time = time_of(text)
+            got = {
+              output.write(gray(64, 48), time)
+              "written"
+            } escape {
+              WriteFailed(message:) -> message
+            }
+            console.print_line("#{time} #{got}")
+          })
+          output.finish()
+        }
+      }
+      ["hasty", ms, from, to, ..rest] -> {
+        with input = Ffmpeg.Read(source(from), reading(rest)) {
+          info = input.info()
+          with output = Ffmpeg.Write(to, writing(rest, (info.width, info.height))) {
+            loop go(count: 0, late: 0) {
+              input.next() match {
+                None -> {
+                  output.finish()
+                  console.print_line("#{count} written, #{late} given up")
+                }
+                Some(frame) -> {
+                  Task.timeout(number(ms), || output.write(frame.image, frame.time)) match {
+                    None    -> go(count, late + 1)
+                    Some(_) -> go(count + 1, late)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      ["opening", ms, to, ..rest] -> {
+        twice(
+          || {
+            with output = Ffmpeg.Write(to, writing(rest, (64, 48))) {
+              output.finish()
+              0
+            }
+          },
+          number(ms),
+        )
+      }
+      ["timeout", ms, from, ..rest] -> {
+        twice(
+          || {
+            with input = Ffmpeg.Read(source(from), reading(rest)) { count_frames(input, 0) }
+          },
+          number(ms),
+        )
+      }
+      ["both", a, b] -> {
+        start = clock.now()
+        with x = Ffmpeg.Read(source(a), READ), y = Ffmpeg.Read(source(b), READ) {
+          counts = Task.both(|| count_frames(x, 0), || count_frames(y, 0))
+          console.print_line("#{counts} after #{clock.now().since(start)}")
+        }
+      }
+      _ -> panic("see the start of main.emel for the commands")
+    }
+  }
+}
+
+fn twice(
+  f: fn() -> Int fails CannotOpen | ReadFailed | WriteFailed uses { Async, Ffmpeg },
+  ms: Int,
+) {
+  clock <- Clock
+  console <- Console
+  [1, 2].each(|_| {
+    start = clock.now()
+    got = Task.timeout(ms, f)
+    console.print_line("#{got} after #{clock.now().since(start)}")
+    clock.sleep(1000)
+  })
+}
+
+fn print_all(input: use Reader, name: String) {
+  console <- Console
+  input.next() match {
+    None -> ()
+    Some(frame) -> {
+      console.print_line("#{name} #{line_of(frame)}")
+      print_all(input, name)
+    }
+  }
+}
+
+## Keeps the only thread that runs fibers for `ms` milliseconds.
+fn compute(ms: Int) {
+  clock <- Clock
+  start = clock.now()
+  loop go() {
+    if clock.now().since(start).to_milliseconds() < Int64.from_int(ms) { go() }
+  }
+}
+
+fn line_of(frame: Frame) -> String {
+  image = frame.image
+  "#{frame.time} #{image.width()}x#{image.height()} #{adler32(image.data())}"
+}
+
+fn gray(width: Int, height: Int) -> Image {
+  data = Bytes.from_list(List.range(0, width * height).map(|_| 128)).or(Bytes.empty())
+  Image.from_bytes(width, height, Gray8, data) match {
+    Some(image) -> image
+    None        -> panic("no gray image")
+  }
+}
+
+fn copy(input: use Reader, output: use Writer, most: Option[Int], count: Int) -> Int
+  fails ReadFailed | WriteFailed {
+  if Some(count) == most {
+    count
+  } else {
+    input.next() match {
+      None -> count
+      Some(frame) -> {
+        output.write(frame.image, frame.time)
+        copy(input, output, most, count + 1)
+      }
+    }
+  }
+}
+
+fn count_frames(input: use Reader, count: Int) -> Int fails ReadFailed {
+  input.next() match {
+    None    -> count
+    Some(_) -> count_frames(input, count + 1)
+  }
+}
+
+## The Adler-32 of the bytes, started from 0 as `framecrc` does.
+fn adler32(data: Bytes) -> String {
+  loop go(i: 0, a: 0, b: 0) {
+    Bytes.get(data, i) match {
+      Some(byte) -> {
+        next = (a + byte) % 65521
+        go(i + 1, next, (b + next) % 65521)
+      }
+      None -> {
+        Bytes.from_list([b / 256, b % 256, a / 256, a % 256]).map(|sum| sum.to_hex()).or("")
+      }
+    }
+  }
+}
+
+fn source(text: String) -> Source {
+  text.split("@@") match {
+    ["camera", name] -> Camera(name:)
+    ["url", address] -> Url(address)
+    [format, name]   -> Device(format:, name:)
+    _                -> if text.contains("://") { Url(text) } else { File(text) }
+  }
+}
+
+fn reading(rest: List[String]) -> ReadSettings {
+  ReadSettings(
+    pixels: value(rest, "pixels") match {
+      Some("gray") -> Gray8
+      Some("bgr")  -> Bgr8
+      _            -> Rgb8
+    },
+    size: value(rest, "size").map(|text| size_of(text)),
+    latest: value(rest, "latest") == Some("yes"),
+    options: options(rest, "in"),
+  )
+}
+
+fn writing(rest: List[String], size: (Int, Int)) -> WriteSettings {
+  WriteSettings(
+    size: value(rest, "out_size").map(|text| size_of(text)).or(size),
+    rate: value(rest, "rate").map(|text| Float.parse(text) escape { ParseError(_) -> -1.0 }).or(
+      30.0,
+    ),
+    format: value(rest, "format"),
+    codec: value(rest, "codec"),
+    bit_rate: value(rest, "bit_rate").map(|text| number(text)),
+    options: options(rest, "out"),
+  )
+}
+
+fn pairs(rest: List[String]) -> List[(String, String)] {
+  rest.map(
+    |text| text.split("=") match {
+      [name, ..values] -> (name, values.join("="))
+      []               -> (text, "")
+    },
+  )
+}
+
+fn value(rest: List[String], name: String) -> Option[String] {
+  pairs(rest).find(|(key, _)| key == name).map(|(_, value)| value)
+}
+
+fn options(rest: List[String], start: String) -> List[(String, String)] {
+  pairs(rest).filter_map(
+    |(key, value)| key.split(".") match {
+      [first, ..names] -> if first == start && names != [] {
+        Some((names.join("."), value))
+      } else {
+        None
+      }
+      [] -> None
+    },
+  )
+}
+
+fn size_of(text: String) -> (Int, Int) {
+  text.split("x") match {
+    [width, height] -> (number(width), number(height))
+    _               -> panic("a size is written as 640x480, not #{text}")
+  }
+}
+
+## Microseconds. An `Int` holds only 35 minutes of them, so `28800s33` is 33 of them after 8 hours.
+fn time_of(text: String) -> Int64 {
+  text.split("s") match {
+    [seconds, rest] -> {
+      Int64.from_int(number(seconds)) * Int64.from_int(1000000) + Int64.from_int(number(rest))
+    }
+    _ -> Int64.from_int(number(text))
+  }
+}
+
+fn number(text: String) -> Int {
+  Int.parse(text) escape { _ -> panic("#{text} is not a number") }
+}

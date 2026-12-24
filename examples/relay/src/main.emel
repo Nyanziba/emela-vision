@@ -1,0 +1,25 @@
+# Blurs what a camera sees, and sends it to an RTSP server.
+
+import Ffmpeg.{Camera, Ffmpeg, READ, SystemFfmpeg, WRITE, WriteSettings}
+import Opencv
+import Std.Process.{Process}
+
+fn main() {
+  with Process, SystemFfmpeg {
+    settings = WriteSettings(size: (1280, 720), ..WRITE)
+    with (
+      camera = Ffmpeg.Read(Camera("/dev/video0"), READ),
+      out = Ffmpeg.Write("rtsp://localhost:8554/live", settings),
+    ) {
+      loop relay() {
+        camera.next() match {
+          None -> out.finish()
+          Some(frame) -> {
+            out.write(Opencv.gaussian_blur(frame.image, 5, 1.2), frame.time)
+            relay()
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+[pome]
+name = "github.com/Nyanziba/emela-vision/examples/relay"
+version = "0.1.0"
+emela = "0.29.2"
+targets = ["native"]
+
+[dependencies]
+"github.com/Nyanziba/emela-vision/ffmpeg" = "v0.1.0"
+"github.com/Nyanziba/emela-vision/image" = "v0.1.0"
+"github.com/Nyanziba/emela-vision/opencv" = "v0.1.0"
+
+[replace]
+"github.com/Nyanziba/emela-vision/ffmpeg" = { path = "../../ffmpeg" }
+"github.com/Nyanziba/emela-vision/image" = { path = "../../image" }
+"github.com/Nyanziba/emela-vision/opencv" = { path = "../../opencv" }
+
+[external]
+allow = ["github.com/Nyanziba/emela-vision/ffmpeg", "github.com/Nyanziba/emela-vision/opencv"]
