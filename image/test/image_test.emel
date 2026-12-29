@@ -16,6 +16,7 @@ fn the_bytes_must_fit_the_size() {
 @test
 fn an_image_has_a_pixel() {
   assert Lib.from_bytes(0, 0, Gray8, Bytes.empty()).is_none()
+  assert Lib.from_bytes(5, 0, Gray8, Bytes.empty()).is_none()
   assert Lib.from_bytes(0, 5, Rgb8, Bytes.empty()).is_none()
   assert Lib.from_bytes(-2, -3, Gray8, Bytes.hex("000102030405")).is_none()
 }
@@ -61,6 +62,21 @@ fn there_are_no_pixels_outside() {
 }
 
 @test
+fn a_column_cannot_wrap_into_another_row() {
+  image = made(2, 2, Gray8, Bytes.hex("01020304"))
+  assert image.at(2, 0, 0) == None
+  assert image.at(-1, 1, 0) == None
+}
+
+@test
+fn a_row_outside_the_image_cannot_wrap_back_to_the_first_byte() {
+  image = made(4, 1, Gray8, Bytes.hex("01020304"))
+  # Four bytes per row make these offsets plus and minus 2^32.
+  assert image.at(0, 1073741824, 0) == None
+  assert image.at(0, -1073741824, 0) == None
+}
+
+@test
 fn an_image_is_shown_without_its_pixels() {
   assert "#{made(2, 1, Bgr8, Bytes.hex("010203040506"))}" == "Image(2x1 Bgr8)"
 }
@@ -79,4 +95,21 @@ fn made(width: Int, height: Int, pixels: Lib.Pixels, data: Bytes) -> Image {
     Some(image) -> image
     None        -> panic("not an image")
   }
+}
+
+@test
+fn reading_every_channel_in_row_order_recovers_the_input() {
+  data = Bytes.hex("000102030405060708090a0b0c0d0e0f1011")
+  [(Gray8, 1), (Rgb8, 3), (Bgr8, 3)].each(|(kind, channels)| {
+    [1, 2, 3, 6].each(|width| {
+      height = Bytes.size(data) / channels / width
+      image = made(width, height, kind, data)
+      read = List.flat_map(List.range(0, height), |y| {
+        List.flat_map(List.range(0, width), |x| {
+          List.map(List.range(0, channels), |c| image.at(x, y, c))
+        })
+      })
+      assert read == List.map(Bytes.to_list(data), |byte| Some(byte))
+    })
+  })
 }
