@@ -86,7 +86,7 @@ fn the_frames_are_scaled_to_the_size() {
 @test
 fn who_stops_waiting_loses_no_frame() {
   slow = Device("lavfi", "testsrc2=size=64x48:rate=5:duration=0.6,realtime")
-  with Process, SystemFfmpeg, input = Ffmpeg.Read(slow, READ) {
+  with Process(), SystemFfmpeg, input = Ffmpeg.Read(slow, READ) {
     time = || input.next().map(|frame| frame.time)
     assert time() == Some(0)
     assert Task.timeout(10, time) == None
@@ -100,7 +100,7 @@ fn who_stops_waiting_loses_no_frame() {
 @test
 fn latest_leaves_out_what_is_old() {
   live = Device("lavfi", "testsrc2=size=64x48:rate=50:duration=1,realtime")
-  with Process, SystemFfmpeg, input = Ffmpeg.Read(live, ReadSettings(latest: True, ..READ)) {
+  with Process(), SystemFfmpeg, input = Ffmpeg.Read(live, ReadSettings(latest: True, ..READ)) {
     clock <- Clock
     first = input.next().map(|frame| frame.time)
     assert first == Some(0)
@@ -125,7 +125,7 @@ fn a_file_that_is_not_there_cannot_be_opened() {
 
 @test
 fn what_is_written_comes_back() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     path = "#{prepared()}/colors.mkv"
     # FFV1 loses nothing, and Matroska keeps every time in milliseconds.
     frames = [
@@ -146,7 +146,7 @@ fn what_is_written_comes_back() {
 
 @test
 fn an_image_of_another_size_is_scaled() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     path = "#{prepared()}/scaled.mkv"
     with output = Ffmpeg.Write(path, WriteSettings(size: (12, 8), codec: Some("ffv1"), ..WRITE)) {
       output.write(image(6, 4, Bgr8, "0a141e"), 0)
@@ -162,7 +162,7 @@ fn an_image_of_another_size_is_scaled() {
 
 @test
 fn the_rate_of_a_video_can_be_that_of_another() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     folder = prepared()
     rate_of = |path| with input = Ffmpeg.Read(File(path), READ) { input.info().rate }
     write = |path, rate| {
@@ -185,7 +185,7 @@ fn the_rate_of_a_video_can_be_that_of_another() {
 
 @test
 fn a_time_that_does_not_increase_is_left_out() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     path = "#{prepared()}/times.mkv"
     with output = Ffmpeg.Write(path, WriteSettings(size: (64, 48), ..WRITE)) {
       written = [0, 40000, 40000, 10000, -1, 80000].map(|time| {
@@ -207,7 +207,7 @@ fn a_time_that_does_not_increase_is_left_out() {
 
 @test
 fn a_mistake_in_the_settings_leaves_the_file_as_it_was() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     fs <- FileSystem
     path = "#{prepared()}/precious.mp4"
     fs.write_text(path, "precious")

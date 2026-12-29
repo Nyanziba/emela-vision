@@ -66,7 +66,7 @@ import Std.Process.{Args, Process}
 import Std.Task
 
 fn main() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     args <- Args
     console <- Console
     clock <- Clock

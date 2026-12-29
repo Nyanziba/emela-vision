@@ -5,7 +5,7 @@ import Opencv
 import Std.Process.{Process}
 
 fn main() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     settings = WriteSettings(size: (1280, 720), ..WRITE)
     with (
       camera = Ffmpeg.Read(Camera("/dev/video0"), READ),
