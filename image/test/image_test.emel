@@ -96,3 +96,20 @@ fn made(width: Int, height: Int, pixels: Lib.Pixels, data: Bytes) -> Image {
     None        -> panic("not an image")
   }
 }
+
+@test
+fn reading_every_channel_in_row_order_recovers_the_input() {
+  data = Bytes.hex("000102030405060708090a0b0c0d0e0f1011")
+  [(Gray8, 1), (Rgb8, 3), (Bgr8, 3)].each(|(kind, channels)| {
+    [1, 2, 3, 6].each(|width| {
+      height = Bytes.size(data) / channels / width
+      image = made(width, height, kind, data)
+      read = List.flat_map(List.range(0, height), |y| {
+        List.flat_map(List.range(0, width), |x| {
+          List.map(List.range(0, channels), |c| image.at(x, y, c))
+        })
+      })
+      assert read == List.map(Bytes.to_list(data), |byte| Some(byte))
+    })
+  })
+}
