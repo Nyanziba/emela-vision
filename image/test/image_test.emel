@@ -16,6 +16,7 @@ fn the_bytes_must_fit_the_size() {
 @test
 fn an_image_has_a_pixel() {
   assert Lib.from_bytes(0, 0, Gray8, Bytes.empty()).is_none()
+  assert Lib.from_bytes(5, 0, Gray8, Bytes.empty()).is_none()
   assert Lib.from_bytes(0, 5, Rgb8, Bytes.empty()).is_none()
   assert Lib.from_bytes(-2, -3, Gray8, Bytes.hex("000102030405")).is_none()
 }
@@ -58,6 +59,21 @@ fn there_are_no_pixels_outside() {
   assert image.at(0, -1, 0) == None
   assert image.at(0, 0, 3) == None
   assert image.at(0, 0, -1) == None
+}
+
+@test
+fn a_column_cannot_wrap_into_another_row() {
+  image = made(2, 2, Gray8, Bytes.hex("01020304"))
+  assert image.at(2, 0, 0) == None
+  assert image.at(-1, 1, 0) == None
+}
+
+@test
+fn a_row_outside_the_image_cannot_wrap_back_to_the_first_byte() {
+  image = made(4, 1, Gray8, Bytes.hex("01020304"))
+  # Four bytes per row make these offsets plus and minus 2^32.
+  assert image.at(0, 1073741824, 0) == None
+  assert image.at(0, -1073741824, 0) == None
 }
 
 @test
