@@ -10,7 +10,7 @@ import Opencv
 import Std.Process.{Process}
 
 fn main() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     settings = WriteSettings(size: (1280, 720), ..WRITE)
     with (
       camera = Ffmpeg.Read(Camera("/dev/video0"), READ),
@@ -42,7 +42,7 @@ fn main() {
 
 ## 用意するもの
 
-Emela 0.29.2、C と C++ のコンパイラ、pkg-config、FFmpeg と OpenCV の開発用のファイルが要ります。
+Emela 0.29.3、C と C++ のコンパイラ、pkg-config、FFmpeg と OpenCV の開発用のファイルが要ります。
 
 Ubuntu では、次のとおりです。
 
@@ -105,7 +105,7 @@ import Std.Console.{Console}
 import Std.Process.{Process}
 
 fn main() {
-  with Process, SystemFfmpeg, input = Ffmpeg.Read(File("in.mp4"), READ) {
+  with Process(), SystemFfmpeg, input = Ffmpeg.Read(File("in.mp4"), READ) {
     console <- Console
     console.print_line("#{input.info()}")
     loop each() {
@@ -157,7 +157,7 @@ import Std.Console.{Console}
 import Std.Process.{Process}
 
 fn main() {
-  with Process {
+  with Process() {
     console <- Console
     {
       with SystemFfmpeg, input = Ffmpeg.Read(File("in.mp4"), READ) {
@@ -181,7 +181,7 @@ import Std.Console.{Console}
 import Std.Process.{Process}
 
 fn main() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     settings = ReadSettings(
       latest: True,
       options: [("input_format", "mjpeg"), ("video_size", "1280x720"), ("framerate", "30")],
@@ -233,7 +233,7 @@ import Std.Process.{Process}
 import Std.Task
 
 fn main() {
-  with Process, SystemFfmpeg {
+  with Process(), SystemFfmpeg {
     console <- Console
     clock <- Clock
     loop open() {
@@ -275,7 +275,7 @@ import Ffmpeg.{Ffmpeg, File, READ, SystemFfmpeg, WRITE, WriteSettings}
 import Std.Process.{Process}
 
 fn main() {
-  with Process, SystemFfmpeg, input = Ffmpeg.Read(File("in.mp4"), READ) {
+  with Process(), SystemFfmpeg, input = Ffmpeg.Read(File("in.mp4"), READ) {
     settings = WriteSettings(size: (640, 360), rate: input.info().rate, ..WRITE)
     with output = Ffmpeg.Write("out.mkv", settings) {
       loop copy() {
@@ -334,7 +334,7 @@ import Opencv.{ImageFiles, SystemImageFiles}
 import Std.Process.{Process}
 
 fn main() {
-  with Process, SystemImageFiles {
+  with Process(), SystemImageFiles {
     files <- ImageFiles
     photo = files.read("photo.jpg", Rgb8)
     smooth = Opencv.gaussian_blur(Opencv.convert(photo, Gray8), 5, 1.2)
@@ -409,7 +409,7 @@ fn matches(before: Image, after: Image) -> List[(Point, Point)] {
 
 ## 試す
 
-`EMELA` に Emela 0.29.2 の実行ファイルを入れておきます。`check` の試験には `ffmpeg` コマンドも要ります。
+`EMELA` に Emela 0.29.3 の実行ファイルを入れておきます。`check` の試験には `ffmpeg` コマンドも要ります。
 
 ```sh
 export EMELA=emela

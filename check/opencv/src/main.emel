@@ -34,7 +34,7 @@ import Std.Process.{Args, Process}
 const SIZES: List[(Int, Int)] = [(1, 1), (1, 7), (7, 1), (5, 3), (64, 48), (321, 181)]
 
 fn main() {
-  with Process, SystemImageFiles {
+  with Process(), SystemImageFiles {
     args <- Args
     args.list() match {
       [folder] -> SIZES.each(|(width, height)| compare(folder, width, height))
